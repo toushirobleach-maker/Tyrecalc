@@ -1,0 +1,792 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Визуальный калькулятор пятна контакта — v7.3</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    html, body { height: 100%; }
+    .number-input::-webkit-outer-spin-button, .number-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+    .number-input { -moz-appearance: textfield; }
+    .badge { display:inline-flex; align-items:center; gap:.35rem; font-size:.7rem; padding:.15rem .5rem; border-radius:.5rem; border:1px solid rgba(100,116,139,.35); color:#334155; background:#f8fafc; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900">
+  <div id="root" class="min-h-screen"></div>
+
+  <script type="text/babel">
+    const { useMemo, useState, useEffect } = React;
+
+    // ---------- helpers ----------
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const fmt = (n, d = 2) => (isFinite(n) ? n.toLocaleString('ru-RU', { maximumFractionDigits: d, minimumFractionDigits: d }) : '—');
+    const normSize = s => s.replace('ZR','R');
+    const sizeStr = (w,a,r) => `${w}/${a}R${r}`;
+
+    const g = 9.81; // m/s^2
+    const paFromGauge = bar => Math.max(0, +bar||0) * 1e5;
+    function paHotFromColdGauge(Pg_bar_cold, TcoldC, ThotC, Patm_bar=1.01325){
+      const TcoldK = (+TcoldC||0) + 273.15, ThotK = (+ThotC||0) + 273.15;
+      const Pabs_cold = (+Pg_bar_cold||0) + (+Patm_bar||0);
+      const Pabs_hot  = Pabs_cold * (ThotK / TcoldK);
+      const Pg_hot    = Math.max(0, Pabs_hot - (+Patm_bar||0));
+      return Pg_hot * 1e5; // Pa
+    }
+
+    // ---------- База шин (с индивидуальным alpha_model) ----------
+    const TIRE_DB = [
+      { id:"michelin_ps4s_245_40r18", brand:"Michelin", model:"Pilot Sport 4S", category:"Max Performance Summer", size:"245/40ZR18", tread_width_mm:213.4, section_width_mm:248.9, k:0.857, alpha_model:0.90 },
+      { id:"conti_sc7_265_35r19", brand:"Continental", model:"SportContact 7", category:"Max Performance Summer", size:"265/35ZR19", tread_width_mm:243.8, section_width_mm:271.8, k:0.897, alpha_model:0.94 },
+      { id:"yoko_a052_245_40r18", brand:"Yokohama", model:"ADVAN A052", category:"Extreme Performance Summer", size:"245/40R18", tread_width_mm:228.6, section_width_mm:248.9, k:0.918, alpha_model:0.97 },
+      { id:"bs_re71rs_245_40r18", brand:"Bridgestone", model:"Potenza RE-71RS", category:"Extreme Performance Summer", size:"245/40R18", tread_width_mm:203.2, section_width_mm:248.9, k:0.816, alpha_model:0.95 },
+      { id:"toyo_r888r_245_40r18", brand:"Toyo", model:"Proxes R888R", category:"Streetable Track & Competition", size:"245/40ZR18", tread_width_mm:221.0, section_width_mm:248.9, k:0.888, alpha_model:0.94 },
+      { id:"yoko_ad09_245_40r18", brand:"Yokohama", model:"ADVAN Neova AD09", category:"Extreme Performance Summer", size:"245/40R18", tread_width_mm:223.5, section_width_mm:243.8, k:0.917, alpha_model:0.94 },
+      { id:"pirelli_pz4_245_40r20", brand:"Pirelli", model:"P Zero (PZ4)", category:"Max Performance Summer", size:"245/40R20", tread_width_mm:213.4, section_width_mm:259.1, k:0.824, alpha_model:0.89 },
+      { id:"hankook_rs4_265_35r18", brand:"Hankook", model:"Ventus R-S4", category:"Extreme Performance Summer", size:"265/35ZR18", tread_width_mm:248.9, section_width_mm:279.4, k:0.891, alpha_model:0.94 },
+      { id:"vitour_p1_245_40r18", brand:"Vitour", model:"Tempesta P1", category:"200TW Performance", size:"245/40R18", tread_width_mm:228.6, section_width_mm:246.4, k:0.928, alpha_model:0.92 },
+      { id:"vitour_p1_245_35r19", brand:"Vitour", model:"Tempesta P1", category:"200TW Performance", size:"245/35R19", tread_width_mm:223.5, section_width_mm:246.4, k:0.907, alpha_model:0.92 },
+      { id:"michelin_cup2_245_35r20", brand:"Michelin", model:"Pilot Sport Cup 2", category:"Streetable Track & Competition", size:"245/35ZR20", tread_width_mm:226.1, section_width_mm:248.9, k:0.908, alpha_model:0.96 }
+    ];
+
+    const MU_DB = {
+  "Continental SportContact 7": {
+    key: "Continental SportContact 7",
+    category: "UUHP",
+    alpha: 1.02,
+    grip_index: 1.02,
+    mu_dry_abs_100kmh: 1.185823378591797,
+    mu_wet_abs_100kmh: 0.7846351778952704,
+    mu_lat_peak: null,
+    conf: "high",
+    sources: [
+      { name: "Tyre Reviews UUHP 2022 (dry/wet braking)", url: "https://www.tire-reviews.com/Tire-Tests/2022-Tire-Reviews-UHP-Summer-Tire-Test.htm" }
+    ]
+  },
+  "Michelin Pilot Sport 4S": {
+    key: "Michelin Pilot Sport 4S",
+    category: "UUHP",
+    alpha: 1.00,
+    grip_index: 1.00,
+    mu_dry_abs_100kmh: 1.1661358276872194,
+    mu_wet_abs_100kmh: 0.7434088351519544,
+    mu_lat_peak: 0.99,
+    conf: "high",
+    sources: [
+      { name: "Tyre Reviews UUHP 2022 (dry/wet braking)", url: "https://www.tire-reviews.com/Tire-Tests/2022-Tire-Reviews-UHP-Summer-Tire-Test.htm" },
+      { name: "Car and Driver GT500 (skidpad PS4S)", url: "https://www.caranddriver.com/reviews/a35007721/2020-ford-mustang-shelby-gt500-by-the-numbers/" }
+    ]
+  },
+  "Bridgestone Potenza Sport": {
+    key: "Bridgestone Potenza Sport",
+    category: "UUHP",
+    alpha: 1.01,
+    grip_index: 0.98,
+    mu_dry_abs_100kmh: 1.1111232053076245,
+    mu_wet_abs_100kmh: 0.7364493815369765,
+    mu_lat_peak: null,
+    conf: "high",
+    sources: [
+      { name: "Tyre Reviews UUHP 2022 (dry/wet braking)", url: "https://www.tire-reviews.com/Tire-Tests/2022-Tire-Reviews-UHP-Summer-Tire-Test.htm" }
+    ]
+  },
+  "Goodyear Eagle F1 SuperSport": {
+    key: "Goodyear Eagle F1 SuperSport",
+    category: "UUHP",
+    alpha: 1.00,
+    grip_index: 0.99,
+    mu_dry_abs_100kmh: 1.1218985016511667,
+    mu_wet_abs_100kmh: 0.6943294169089128,
+    mu_lat_peak: null,
+    conf: "medium",
+    sources: [
+      { name: "Tyre Reviews UUHP 2022 (dry/wet braking)", url: "https://www.tire-reviews.com/Tire-Tests/2022-Tire-Reviews-UHP-Summer-Tire-Test.htm" }
+    ]
+  },
+  "Pirelli P Zero PZ4": {
+    key: "Pirelli P Zero PZ4",
+    category: "UUHP",
+    alpha: 0.99,
+    grip_index: 0.98,
+    mu_dry_abs_100kmh: null,
+    mu_wet_abs_100kmh: null,
+    mu_lat_peak: null,
+    conf: "medium",
+    sources: [
+      { name: "Tyre Reviews PZ4 page (multiple tests)", url: "https://www.tyrereviews.com/Tyre/pirelli/p-zero-pz4.htm" },
+      { name: "Sport Auto 2022 test summary", url: "https://www.wheel-size.com/articles/sportauto-2022-summer-tire-test-r19/" }
+    ]
+  },
+  "Yokohama Advan A052": {
+    key: "Yokohama Advan A052",
+    category: "Extreme Performance",
+    alpha: 1.06,
+    grip_index: 1.05,
+    mu_dry_abs_100kmh: null,
+    mu_wet_abs_100kmh: null,
+    mu_lat_peak: 1.05,
+    conf: "medium",
+    sources: [
+      { name: "Tire Rack 2023 Extreme Perf test (context)", url: "https://www.tirerack.com/tires/tests/testDisplay.jsp?ttid=315" }
+    ]
+  },
+  "Bridgestone Potenza RE-71RS": {
+    key: "Bridgestone Potenza RE-71RS",
+    category: "Extreme Performance",
+    alpha: 1.05,
+    grip_index: 1.04,
+    mu_dry_abs_100kmh: null,
+    mu_wet_abs_100kmh: null,
+    mu_lat_peak: 1.05,
+    conf: "medium",
+    sources: [
+      { name: "Tire Rack RE-71RS Preview (skidpad +0.03g)", url: "https://www.tirerack.com/tires/tests/testDisplay.jsp?ttid=285" }
+    ]
+  },
+  "Yokohama Advan Neova AD09": {
+    key: "Yokohama Advan Neova AD09",
+    category: "Extreme Performance",
+    alpha: 1.03,
+    grip_index: 1.02,
+    mu_dry_abs_100kmh: null,
+    mu_wet_abs_100kmh: null,
+    mu_lat_peak: 1.02,
+    conf: "medium",
+    sources: [
+      { name: "Tire Rack 2022/2024 AD09 tests (context)", url: "https://www.tirerack.com/tires/tests/testDisplay.jsp?ttid=295" }
+    ]
+  },
+  "Hankook Ventus R-S4": {
+    key: "Hankook Ventus R-S4",
+    category: "Extreme Performance (Endurance)",
+    alpha: 1.02,
+    grip_index: 0.98,
+    mu_dry_abs_100kmh: null,
+    mu_wet_abs_100kmh: null,
+    mu_lat_peak: 1.00,
+    conf: "medium",
+    sources: [
+      { name: "Tire Rack 2017 test (wear, pace)", url: "https://www.tirerack.com/tires/tests/testDisplay.jsp?ttid=226" }
+    ]
+  },
+  "Toyo Proxes R888R": {
+    key: "Toyo Proxes R888R",
+    category: "Track Day/Semi Slick",
+    alpha: 1.07,
+    grip_index: 1.03,
+    mu_dry_abs_100kmh: null,
+    mu_wet_abs_100kmh: null,
+    mu_lat_peak: 1.04,
+    conf: "low",
+    sources: [
+      { name: "Tyre Reviews R888R test roundup", url: "https://www.tyrereviews.com/Tyre/toyo/R888-R.htm" }
+    ]
+  },
+  "Michelin Pilot Sport Cup 2": {
+    key: "Michelin Pilot Sport Cup 2",
+    category: "Track Day/Semi Slick",
+    alpha: 1.08,
+    grip_index: 1.10,
+    mu_dry_abs_100kmh: null,
+    mu_wet_abs_100kmh: null,
+    mu_lat_peak: 1.13,
+    conf: "high",
+    sources: [
+      { name: "Car and Driver GT500 (skidpad Cup 2)", url: "https://www.caranddriver.com/reviews/a35007721/2020-ford-mustang-shelby-gt500-by-the-numbers/" }
+    ]
+  },
+  "Nankang Sportnex CR-S": {
+    key: "Nankang Sportnex CR-S",
+    category: "Extreme Performance",
+    alpha: 1.04,
+    grip_index: 1.05,
+    mu_dry_abs_100kmh: null,
+    mu_wet_abs_100kmh: null,
+    mu_lat_peak: 1.06,
+    conf: "medium",
+    sources: [
+      { name: "Tire Rack 2023 test (1.06g lateral)", url: "https://www.tirerack.com/tires/tests/testDisplay.jsp?ttid=315" }
+    ]
+  },
+  "Vitour Tempesta P1": {
+    key: "Vitour Tempesta P1",
+    category: "Extreme Performance / Super 200",
+    alpha: 1.05,
+    grip_index: 1.07,
+    mu_dry_abs_100kmh: null,
+    mu_wet_abs_100kmh: null,
+    mu_lat_peak: 1.07,
+    conf: "low",
+    sources: [
+      { name: "GRM / community testing roundups", url: "https://grassrootsmotorsports.com/articles/vitour-tempesta-p1-redeption-200tw-tire-test/" }
+    ]
+  }
+};
+
+    const ALPHA_BY_CATEGORY = {
+      'Max Performance Summer': 0.92,
+      'Extreme Performance Summer': 0.90,
+      'Streetable Track & Competition': 0.88,
+      '200TW Performance': 0.90
+    };
+
+    // Индекс по модели (для среднего k и среднего alpha_model)
+    const MODEL_INDEX = (()=>{
+      const m = new Map();
+      for(const rec of TIRE_DB){
+        const key = rec.brand+'|'+rec.model;
+        if(!m.has(key)) m.set(key, { key, brand:rec.brand, model:rec.model, category:rec.category, records:[], k_sum:0, k_n:0, a_sum:0, a_n:0 });
+        const it = m.get(key);
+        it.records.push(rec);
+        const k = Number.isFinite(rec.k) ? rec.k : (rec.tread_width_mm && rec.section_width_mm ? rec.tread_width_mm/rec.section_width_mm : undefined);
+        if(Number.isFinite(k)) { it.k_sum += k; it.k_n += 1; }
+        if(Number.isFinite(rec.alpha_model)) { it.a_sum += rec.alpha_model; it.a_n += 1; }
+      }
+      for(const it of m.values()){
+        it.k_avg = it.k_n ? it.k_sum / it.k_n : undefined;
+        it.alpha_avg = it.a_n ? it.a_sum / it.a_n : undefined;
+      }
+      return m;
+    })();
+
+    const MODELS = Array.from(MODEL_INDEX.values());
+    const K_AVG = (()=>{ const ks = TIRE_DB.map(r=> Number.isFinite(r.k)? r.k : (r.tread_width_mm && r.section_width_mm ? r.tread_width_mm/r.section_width_mm : undefined)).filter(Number.isFinite); return ks.reduce((s,x)=>s+x,0)/ks.length; })();
+
+    const widthOptions  = [195,205,215,225,235,245,255,265,275,285,295,305];
+    const aspectOptions = [30,35,40,45,50,55,60,65];
+    const rimOptions    = [17,18,19,20];
+
+    const matchesForSize = (w,a,r) => TIRE_DB.filter(rec => normSize(rec.size) === normSize(sizeStr(w,a,r)));
+
+    // ----- чувствительность µ к давлению -----
+    const PRESS_EXP_BY_CAT = {
+      'Max Performance Summer': 0.30,
+      'Extreme Performance Summer': 0.26,
+      'Streetable Track & Competition': 0.22,
+      '200TW Performance': 0.28
+    };
+    function muPressLaw(Pbar, exp){
+      const Pref = 2.2; // бар
+      const p = clamp(Pbar, 1.0, 3.5);
+      const e = clamp(exp ?? 0.28, 0.05, 0.6);
+      return Math.pow(Pref / p, e); // <1 при завышенном давлении, >1 при пониженном
+    }
+    function muAlphaFactor(alpha){
+      const k = 0.15; // вклад мягкости каркаса
+      return clamp(1 + k*(1 - clamp(alpha,0.7,1.05)), 0.9, 1.15);
+    }
+
+    // -------- Вариант (A/B) --------
+    function useVariantState(defaults){
+      const [w, setW] = useState(defaults.w || 245);
+      const [a, setA] = useState(defaults.a || 40);
+      const [r, setR] = useState(defaults.r || 18);
+
+      const [pressFrontBar, setPressFrontBar] = useState(2.4);
+      const [pressRearBar,  setPressRearBar ] = useState(2.2);
+      const [samePressure,  setSamePressure] = useState(true);
+
+      const [treadWidthMm, setTreadWidthMm] = useState(Math.round(w*K_AVG));
+      const [widthSource, setWidthSource] = useState('avg');
+
+      const [alpha, setAlpha] = useState(0.90);
+      const [alphaSource, setAlphaSource] = useState('sizeavg');
+      const [selectedModelKey, setSelectedModelKey] = useState('');
+
+      // новая настройка: экспонента чувствительности давления
+      const [bPressExp, setBPressExp] = useState(0.28);
+      const [bSource, setBSource] = useState('auto'); // 'auto' | 'manual'
+
+      const matches = useMemo(()=> matchesForSize(w,a,r), [w,a,r]);
+
+      function inferCategory(){
+        if(selectedModelKey){ const it = MODEL_INDEX.get(selectedModelKey); if(it) return it.category; }
+        if(matches.length) return matches[0].category;
+        return 'Max Performance Summer';
+      }
+
+      useEffect(()=>{
+        // ширина (если не вручную)
+        if(widthSource !== 'manual'){
+          if(selectedModelKey){
+            const t = (()=>{ const it = MODEL_INDEX.get(selectedModelKey); if(!it) return undefined; const ex = it.records.find(rec => normSize(rec.size)===normSize(sizeStr(w,a,r))); if(ex && Number.isFinite(ex.tread_width_mm)) return {value:ex.tread_width_mm, source:'db:model-size'}; if(Number.isFinite(it.k_avg)) return {value:Math.round(w*it.k_avg), source:'db:model-k'}; })();
+            if(t){ setTreadWidthMm(t.value); setWidthSource(t.source); }
+            else if(matches.length){ const avgTread = Math.round(matches.reduce((s,r)=>s+(r.tread_width_mm||0),0)/matches.length); setTreadWidthMm(avgTread); setWidthSource('db:size'); }
+            else { setTreadWidthMm(Math.round(w*K_AVG)); setWidthSource('avg'); }
+          }else{
+            if(matches.length){ const avgTread = Math.round(matches.reduce((s,r)=>s+(r.tread_width_mm||0),0)/matches.length); setTreadWidthMm(avgTread); setWidthSource('db:size'); }
+            else { setTreadWidthMm(Math.round(w*K_AVG)); setWidthSource('avg'); }
+          }
+        }
+        // α (если не вручную)
+        if(alphaSource !== 'manual'){
+          if(selectedModelKey){
+            const it = MODEL_INDEX.get(selectedModelKey);
+            if(it){
+              const ex = it.records.find(rec => normSize(rec.size)===normSize(sizeStr(w,a,r)) && Number.isFinite(rec.alpha_model));
+              if(ex){ setAlpha(ex.alpha_model); setAlphaSource('model'); }
+              else if(Number.isFinite(it.alpha_avg)){ setAlpha(+it.alpha_avg.toFixed(2)); setAlphaSource('model'); }
+              else { setAlpha(ALPHA_BY_CATEGORY[it.category]||0.90); setAlphaSource('sizeavg'); }
+            }
+          }else{
+            if(matches.length){ const withA = matches.filter(r=>Number.isFinite(r.alpha_model)); if(withA.length){ const avgA = withA.reduce((s,r)=>s+r.alpha_model,0)/withA.length; setAlpha(+avgA.toFixed(2)); setAlphaSource('sizeavg'); } else { const avgCat = matches.reduce((s,r)=>s+(ALPHA_BY_CATEGORY[r.category]||0.90),0)/matches.length; setAlpha(+avgCat.toFixed(2)); setAlphaSource('sizeavg'); } }
+            else { setAlpha(0.90); setAlphaSource('sizeavg'); }
+          }
+        }
+        // экспонента b (если авто)
+        if(bSource !== 'manual'){
+          const cat = inferCategory();
+          const bdef = PRESS_EXP_BY_CAT[cat] ?? 0.28;
+          setBPressExp(bdef);
+        }
+      }, [w,a,r, selectedModelKey]);
+
+      return { w,a,r,setW,setA,setR,
+               pressFrontBar,setPressFrontBar, pressRearBar,setPressRearBar, samePressure,setSamePressure,
+               treadWidthMm,setTreadWidthMm, widthSource,setWidthSource,
+               alpha,setAlpha, alphaSource,setAlphaSource, selectedModelKey,setSelectedModelKey,
+               bPressExp,setBPressExp,bSource,setBSource,
+               matches, inferCategory };
+    }
+
+    // ===== Базовые коэффициенты =====
+    const MU0_BY_CATEGORY = {
+      'Max Performance Summer': 1.05,
+      'Extreme Performance Summer': 1.12,
+      'Streetable Track & Competition': 1.20,
+      '200TW Performance': 1.10
+    };
+
+    // === helpers: поиск записи μ по модели и расчёт базового μ ===
+    function getMuDbRecordByModelKey(modelKey){
+      if(!modelKey) return null;
+      const it = MODEL_INDEX.get(modelKey);
+      if(!it) return null;
+      const candidates = [
+        modelKey, // brand|model
+        `${it.brand}|${it.model}`,
+        `${it.brand} ${it.model}`,
+        it.model
+      ];
+      for(const k of candidates){ if(MU_DB[k]) return { db: MU_DB[k], info: it, key: k }; }
+      return { db: null, info: it, key: null };
+    }
+    function computeMuBase(category, selectedModelKey){
+      const mu0 = MU0_BY_CATEGORY[category] || 1.0;
+      const found = getMuDbRecordByModelKey(selectedModelKey);
+      let muBase = mu0, reason = `категория ${category}`; let conf = 'n/a';
+      if(found && found.db){
+        const db = found.db; conf = db.conf || conf;
+        if(Number.isFinite(db.mu_dry_abs_100kmh)){
+          muBase = db.mu_dry_abs_100kmh; reason = 'абс. μ (сухо) из теста';
+        } else {
+          const gi = Number.isFinite(db.grip_index) ? db.grip_index : 1.0;
+          muBase = mu0 * gi; reason = 'категория×grip_index';
+        }
+        if(Number.isFinite(db.mu_lat_peak)){
+          const prev = muBase; muBase = Math.max(muBase, db.mu_lat_peak);
+          if(muBase !== prev) reason += ' + верхний предел по skidpad';
+        }
+        return { muBase, db, reason, conf, modelLabel: `${found.info.brand} ${found.info.model}` };
+      }
+      return { muBase, db:null, reason, conf, modelLabel: null };
+    }
+
+    function muTempFactor(Tc){ const Topt=60; const x = (Tc-Topt); const f = 1 - 0.0006*x*x; return clamp(f,0.8,1.05); }
+    function muLoadFactor(Fz){ const Fref=4000; const n=-0.10; return Math.pow(Math.max(Fz,1)/Fref, n); }
+
+    function deriveCornerState(V, {massKg, frontPct, wheelsFront, wheelsRear, pressureMode, TcoldC, ThotFrontC, ThotRearC, PatmBar, speedKmh, radiusM, muRoad}){
+      const v = Math.max(0, speedKmh)/3.6; // m/s
+      const R = Math.max(1, radiusM);
+      const ay = (v*v)/R; // м/с²
+      const sign = 1; // фиксируем «левый» для рисунка
+      const frontShare = clamp(frontPct/100,0,1), rearShare=1-frontShare;
+      const F_total = massKg * g;
+      const F_front_total = F_total * frontShare;
+      const F_rear_total  = F_total * rearShare;
+
+      const barFrontIn = V.pressFrontBar;
+      const barRearIn  = V.samePressure? V.pressFrontBar : V.pressRearBar;
+      const Pa_front_hot = (pressureMode==='hot') ? paFromGauge(barFrontIn) : paHotFromColdGauge(barFrontIn, TcoldC, ThotFrontC, PatmBar);
+      const Pa_rear_hot  = (pressureMode==='hot') ? paFromGauge(barRearIn)  : paHotFromColdGauge(barRearIn,  TcoldC, ThotRearC,  PatmBar);
+      const P_front_eff = V.alpha * Pa_front_hot;
+      const P_rear_eff  = V.alpha * Pa_rear_hot;
+      const tread_m = Math.max(0.03, (V.treadWidthMm||0)/1000);
+
+      const trackFrontM = 1.60, trackRearM = 1.58, cgHeightM = 0.55;
+      const dF_front = (frontShare*massKg*ay*cgHeightM)/Math.max(trackFrontM,0.5);
+      const dF_rear  = (rearShare *massKg*ay*cgHeightM)/Math.max(trackRearM,0.5);
+      const Fzf_L = F_front_total/2 - dF_front/2; 
+      const Fzf_R = F_front_total/2 + dF_front/2; 
+      const Fzr_L = F_rear_total /2 - dF_rear /2; 
+      const Fzr_R = F_rear_total /2 + dF_rear /2; 
+
+      function patch(Fz, P){ const A = Fz/Math.max(P,1); const L=A/tread_m; return {Fz,A,L,W:tread_m}; }
+      const FL = patch(Fzf_L, P_front_eff), FR=patch(Fzf_R,P_front_eff), RL=patch(Fzr_L,P_rear_eff), RR=patch(Fzr_R,P_rear_eff);
+
+      const category = (V.inferCategory? V.inferCategory() : 'Max Performance Summer');
+      const { muBase } = computeMuBase(category, V.selectedModelKey);
+      const expB = (V.bSource==='manual' ? V.bPressExp : (PRESS_EXP_BY_CAT[category] ?? 0.28));
+      function muEff(Fz, isFront){ const T = isFront? ThotFrontC : ThotRearC; const Pbar = (isFront? Pa_front_hot:Pa_rear_hot)/1e5; const pressF = muPressLaw(Pbar, expB); const alphaF = muAlphaFactor(V.alpha); return clamp(muRoad*muBase*muLoadFactor(Fz)*muTempFactor(T)*pressF*alphaF, 0.6, 2.0); }
+      const muFL=muEff(FL.Fz,true), muFR=muEff(FR.Fz,true), muRL=muEff(RL.Fz,false), muRR=muEff(RR.Fz,false);
+      const capFL = muFL*FL.Fz, capFR = muFR*FR.Fz, capRL=muRL*RL.Fz, capRR=muRR*RR.Fz;
+
+      const Fy_total = massKg*ay;
+      const Fy_front = Fy_total*frontShare, Fy_rear = Fy_total-Fy_front;
+      const Fy_FL = Fy_front * (FL.Fz/(FL.Fz+FR.Fz));
+      const Fy_FR = Fy_front - Fy_FL;
+      const Fy_RL = Fy_rear  * (RL.Fz/(RL.Fz+RR.Fz));
+      const Fy_RR = Fy_rear  - Fy_RL;
+
+      function pack(p, cap, req){ const util = req/Math.max(cap,1); return { ...p, cap, req, util, slip: req>cap }; }
+      const PFL=pack(FL,capFL,Fy_FL), PFR=pack(FR,capFR,Fy_FR), PRL=pack(RL,capRL,Fy_RL), PRR=pack(RR,capRR,Fy_RR);
+
+      const maxW = Math.max(PFL.W, PFR.W, PRL.W, PRR.W);
+      const maxL = Math.max(PFL.L, PFR.L, PRL.L, PRR.L);
+
+      // Индикатор предела скорости
+      const capFront = capFL + capFR; const capRear = capRL + capRR; const capSum = capFront + capRear;
+      const vMaxTotalKmh = Math.sqrt((capSum * R) / Math.max(massKg,1)) * 3.6;
+      const vMaxFrontKmh = Math.sqrt((capFront * R) / Math.max(massKg*frontShare,1)) * 3.6;
+      const vMaxRearKmh  = Math.sqrt((capRear  * R) / Math.max(massKg*(1-frontShare),1)) * 3.6;
+
+      return { v, R, ay, sign, patches:{FL:PFL,FR:PFR,RL:PRL,RR:PRR}, maxW, maxL, vMaxTotalKmh, vMaxFrontKmh, vMaxRearKmh, expB };
+    }
+
+    function WheelTile({label, p, sign, maxW, maxL}){
+      const Wref = 260, Href = 170; // базовый viewBox
+      const color = p.slip ? '#ef4444' : (p.util>0.9 ? '#f59e0b' : '#10b981');
+      const dir = sign>0 ? 1 : -1;
+      // геометрия стрелки в координатах viewBox
+      const pw = Math.max(10, (p.W/Math.max(maxW,0.05)) * 180);
+      const pl = Math.max(12, (p.L/Math.max(maxL,0.1)) * 120);
+      const Lnorm = Math.min(1.6, p.req/Math.max(p.cap,1));
+      const Lpx = 36 + 64*Lnorm;
+      const x0 = dir>0 ? 130 - pw/2 - 14 : 130 + pw/2 + 14;
+      const x1 = dir>0 ? (x0 - Lpx) : (x0 + Lpx);
+
+      return (
+        <div className="w-full h-[180px] rounded-xl border border-slate-200 bg-slate-50 flex flex-col items-center justify-center overflow-hidden">
+          <svg viewBox={`0 0 ${Wref} ${Href}`} width="100%" height="100%">
+            <rect x={(130-pw/2)} y={(85-pl/2)} width={pw} height={pl} rx="6" fill={color} opacity="0.35" stroke={color} strokeWidth="2" />
+            <text x="130" y="85" textAnchor="middle" dominantBaseline="middle" fontSize="16" fill="#0f172a" style={{fontWeight:700}}>{(100*p.util).toFixed(0)}%</text>
+            <text x="130" y="22" textAnchor="middle" fontSize="12" fill="#475569">{label}</text>
+            <defs>
+              <marker id={`arr-${label}`} markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto">
+                <path d="M0,0 L12,6 L0,12 L3,6 z" fill="#334155" />
+              </marker>
+            </defs>
+            <line x1={x0} y1="85" x2={x1} y2="85" stroke="#334155" strokeWidth="3.5" markerEnd={`url(#arr-${label})`} />
+          </svg>
+          <div className="text-[11px] text-slate-700 -mt-1">Fz {fmt(p.Fz,0)} N · Fy {fmt(p.req,0)} / {fmt(p.cap,0)} N · μ<sub>эф</sub>≈{fmt(p.cap/Math.max(p.Fz,1),2)}</div>
+        </div>
+      );
+    }
+
+    function CornerGrid({which, state, maxWGlobal, maxLGlobal}){
+      const { patches, ay, v, R, sign, vMaxTotalKmh, vMaxFrontKmh, vMaxRearKmh, expB } = state;
+      const maxW = Math.max(maxWGlobal||state.maxW, 0.05);
+      const maxL = Math.max(maxLGlobal||state.maxL, 0.1);
+      return (
+        <div className="rounded-2xl bg-white shadow p-4 w-full">
+          <div className="flex items-center justify-between">
+            <h2 className="font-semibold">Динамика — вариант {which}</h2>
+            <div className="text-xs text-slate-600">v<sub>max</sub> ≈ <b>{fmt(vMaxTotalKmh,0)}</b> км/ч · перед <b>{fmt(vMaxFrontKmh,0)}</b> · зад <b>{fmt(vMaxRearKmh,0)}</b> · b=<b>{fmt(expB,2)}</b></div>
+          </div>
+          <div className="text-sm text-slate-600 mb-3">R=<b>{fmt(R,1)}</b> м · v=<b>{fmt(v*3.6,0)}</b> км/ч · a<sub>y</sub>=<b>{fmt(ay/9.81,2)}</b> g</div>
+          <div className="grid sm:grid-cols-2 gap-4 sm:gap-5">
+            <WheelTile label="FL" p={patches.FL} sign={sign} maxW={maxW} maxL={maxL} />
+            <WheelTile label="FR" p={patches.FR} sign={sign} maxW={maxW} maxL={maxL} />
+            <WheelTile label="RL" p={patches.RL} sign={sign} maxW={maxW} maxL={maxL} />
+            <WheelTile label="RR" p={patches.RR} sign={sign} maxW={maxW} maxL={maxL} />
+          </div>
+        </div>
+      );
+    }
+
+    function App(){
+      // авто
+      const [massKg, setMassKg] = useState(1500);
+      const [frontPct, setFrontPct] = useState(55);
+      const [wheelsFront, setWheelsFront] = useState(2);
+      const [wheelsRear,  setWheelsRear ] = useState(2);
+
+      // режим давления (общий) + температуры
+      const [pressureMode, setPressureMode] = useState('hot'); // 'hot' | 'cold'
+      const [TcoldC, setTcoldC] = useState(20);
+      const [ThotFrontC, setThotFrontC] = useState(60);
+      const [ThotRearC,  setThotRearC ] = useState(60);
+      const [PatmBar, setPatmBar] = useState(1.01325);
+
+      // варианты
+      const A = useVariantState({ w:245, a:40, r:18 });
+      const B = useVariantState({ w:245, a:40, r:18 });
+
+      // ===== Панель динамики (общая для A и B) =====
+      const [speedKmh, setSpeedKmh] = useState(80);
+      const [radiusM, setRadiusM] = useState(60);
+      const [muRoad, setMuRoad] = useState(1.0);
+
+      const baseArgs = {massKg, frontPct, wheelsFront, wheelsRear, pressureMode, TcoldC, ThotFrontC, ThotRearC, PatmBar, speedKmh, radiusM, muRoad};
+      const stateA = useMemo(()=> deriveCornerState(A, baseArgs), [A.alpha, A.bPressExp, A.bSource, A.pressFrontBar, A.pressRearBar, A.samePressure, A.treadWidthMm, A.w, A.a, A.r, JSON.stringify(baseArgs)]);
+      const stateB = useMemo(()=> deriveCornerState(B, baseArgs), [B.alpha, B.bPressExp, B.bSource, B.pressFrontBar, B.pressRearBar, B.samePressure, B.treadWidthMm, B.w, B.a, B.r, JSON.stringify(baseArgs)]);
+      const maxWGlobal = Math.max(stateA.maxW, stateB.maxW);
+      const maxLGlobal = Math.max(stateA.maxL, stateB.maxL);
+
+      // ===== Статика наложения пятен (верхнее сравнение) =====
+      function buildModel(V){
+        const frontShare = clamp(frontPct/100, 0, 1), rearShare = 1-frontShare;
+        const F_total_N = massKg * g, F_front_N = F_total_N * frontShare, F_rear_N = F_total_N * rearShare;
+        const Nf = Math.max(1, +wheelsFront), Nr = Math.max(1, +wheelsRear);
+        const F_per_wheel_front = F_front_N / Nf, F_per_wheel_rear = F_rear_N / Nr;
+        const rearBarIn = V.samePressure ? V.pressFrontBar : V.pressRearBar;
+        const P_front_hot_Pa = (pressureMode==='hot') ? paFromGauge(V.pressFrontBar) : paHotFromColdGauge(V.pressFrontBar, TcoldC, ThotFrontC, PatmBar);
+        const P_rear_hot_Pa  = (pressureMode==='hot') ? paFromGauge(rearBarIn)      : paHotFromColdGauge(rearBarIn,  TcoldC, ThotRearC,  PatmBar);
+        const P_front_eff_Pa = V.alpha * P_front_hot_Pa, P_rear_eff_Pa = V.alpha * P_rear_hot_Pa;
+        const A_front_m2 = F_per_wheel_front / P_front_eff_Pa, A_rear_m2 = F_per_wheel_rear / P_rear_eff_Pa;
+        const tread_m = Math.max(0.03, (V.treadWidthMm||0)/1000);
+        const L_front_m = A_front_m2 / tread_m, L_rear_m = A_rear_m2 / tread_m;
+        return { A_front_m2, A_rear_m2, L_front_m, L_rear_m, tread_m };
+      }
+      const MA = useMemo(()=>buildModel(A), [massKg, frontPct, wheelsFront, wheelsRear, pressureMode, TcoldC, ThotFrontC, ThotRearC, PatmBar, A.alpha, A.pressFrontBar, A.pressRearBar, A.samePressure, A.treadWidthMm]);
+      const MB = useMemo(()=>buildModel(B), [massKg, frontPct, wheelsFront, wheelsRear, pressureMode, TcoldC, ThotFrontC, ThotRearC, PatmBar, B.alpha, B.pressFrontBar, B.pressRearBar, B.samePressure, B.treadWidthMm]);
+      const maxLen = Math.max(MA.L_front_m, MA.L_rear_m, MB.L_front_m, MB.L_rear_m, 0.15);
+      const maxTread = Math.max(MA.tread_m, MB.tread_m, 0.05);
+      const innerW = 280, innerH = 180; const scalePatch = Math.min(innerW/maxTread, innerH/maxLen);
+
+      function PatchOverlay({ title, axis='front' }){
+        const wA = MA.tread_m * scalePatch, hA = (axis==='front'? MA.L_front_m : MA.L_rear_m) * scalePatch;
+        const wB = MB.tread_m * scalePatch, hB = (axis==='front'? MB.L_front_m : MB.L_rear_m) * scalePatch;
+        return (
+          <div className="rounded-2xl shadow bg-white p-4">
+            <div className="flex items-center justify-between mb-2"><h3 className="font-semibold">{title}</h3></div>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+              <div>
+                <div className="text-xs text-slate-500 mb-2">Наложение A/B (единый масштаб):</div>
+                <div className="relative rounded-xl border border-slate-300 bg-slate-100" style={{width:300,height:200}}>
+                  <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-md border-2 border-sky-600/80 bg-sky-400/30" style={{ width:wA, height:hA }} title="A" />
+                  <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-md border-2 border-pink-600/80 bg-pink-400/25" style={{ width:wB, height:hB }} title="B" />
+                </div>
+                <div className="flex gap-3 mt-2 text-xs"><span className="inline-flex items-center gap-1"><span className="w-3 h-3 bg-sky-400 border border-sky-600 rounded-sm"></span> Вариант A</span><span className="inline-flex items-center gap-1"><span className="w-3 h-3 bg-pink-400 border border-pink-600 rounded-sm"></span> Вариант B</span></div>
+              </div>
+              <div className="text-sm grid grid-cols-2 gap-2">
+                <div className="text-slate-500">Длина пятна</div>
+                <div>A: <b>{fmt((axis==='front'?MA.L_front_m:MA.L_rear_m)*100,1)} см</b> · B: <b>{fmt((axis==='front'?MB.L_front_m:MB.L_rear_m)*100,1)} см</b></div>
+                <div className="text-slate-500">Ширина (протектор)</div>
+                <div>A: <b>{fmt(MA.tread_m*100,1)} см</b> · B: <b>{fmt(MB.tread_m*100,1)} см</b></div>
+                <div className="text-slate-500">Площадь на шину</div>
+                <div>A: <b>{fmt(((axis==='front'?MA.A_front_m2:MA.A_rear_m2)*1e4),1)} см²</b> · B: <b>{fmt(((axis==='front'?MB.A_front_m2:MB.A_rear_m2)*1e4),1)} см²</b></div>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      function EffRow({label, V}){
+        const frontShare = clamp(frontPct/100,0,1); const rearShare = 1-frontShare;
+        const F_total_N = massKg * g, F_front_N = F_total_N * frontShare, F_rear_N = F_total_N * rearShare;
+        const Nf = Math.max(1, +wheelsFront), Nr = Math.max(1, +wheelsRear);
+        const F_per_wheel_front = F_front_N / Nf, F_per_wheel_rear = F_rear_N / Nr;
+        const rearBarIn = V.samePressure ? V.pressFrontBar : V.pressRearBar;
+        const P_front_hot_Pa = (pressureMode==='hot') ? paFromGauge(V.pressFrontBar) : paHotFromColdGauge(V.pressFrontBar, TcoldC, ThotFrontC, PatmBar);
+        const P_rear_hot_Pa  = (pressureMode==='hot') ? paFromGauge(rearBarIn)      : paHotFromColdGauge(rearBarIn,  TcoldC, ThotRearC,  PatmBar);
+        const P_front_eff_Pa = V.alpha * P_front_hot_Pa, P_rear_eff_Pa = V.alpha * P_rear_hot_Pa;
+        const A_front_m2 = F_per_wheel_front / P_front_eff_Pa, A_rear_m2 = F_per_wheel_rear / P_rear_eff_Pa;
+        const tread_m = Math.max(0.03, (V.treadWidthMm||0)/1000);
+        const L_front_m = A_front_m2 / tread_m, L_rear_m = A_rear_m2 / tread_m;
+        return (
+          <div>
+            {label} — P̄: перед <b>{fmt((V.alpha * ((pressureMode==='hot')? paFromGauge(V.pressFrontBar) : paHotFromColdGauge(V.pressFrontBar, TcoldC, ThotFrontC, PatmBar)))/1000,0)} кПа</b>, зад <b>{fmt((V.alpha * ((pressureMode==='hot')? paFromGauge(rearBarIn) : paHotFromColdGauge(rearBarIn, TcoldC, ThotRearC, PatmBar)))/1000,0)} кПа</b>; дорожка: <b>{fmt(V.treadWidthMm,0)} мм</b>; L<sub>перед</sub> ≈ {fmt(L_front_m*100,1)} см; L<sub>зад</sub> ≈ {fmt(L_rear_m*100,1)} см
+          </div>
+        );
+      }
+
+      function VariantCard({ label, V, muFrontEff, muRearEff }) {
+        const sizeLabel = sizeStr(V.w, V.a, V.r);
+        const widthBadge = V.widthSource === 'db:model-size' ? 'БД (модель+размер)' : V.widthSource === 'db:model-k' ? 'БД (модель, k)' : V.widthSource === 'db:size' ? 'БД (среднее по размеру)' : V.widthSource === 'avg' ? 'среднее k по базе' : 'вручную';
+        const alphaBadge = V.alphaSource === 'model' ? 'по модели БД' : V.alphaSource === 'sizeavg' ? 'по размеру (сред.)' : 'вручную';
+        const kEff = V.w ? V.treadWidthMm / V.w : NaN;
+        const cat = V.inferCategory();
+        const bDef = PRESS_EXP_BY_CAT[cat] ?? 0.28;
+        const passport = computeMuBase(cat, V.selectedModelKey);
+        const rearInputCls = "w-full number-input bg-slate-50 border border-slate-300 rounded-lg px-3 py-2" + (V.samePressure ? " opacity-50" : "");
+        return (
+          <div className="rounded-2xl bg-white shadow p-4">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <h2 className="font-semibold">{label}</h2>
+              <div className="text-xs text-slate-500">Источник ширины: <span className="badge">{widthBadge}</span> · α: <span className="badge">{alphaBadge}</span> · k: <span className="badge">{isFinite(kEff) ? fmt(kEff, 3) : '—'}</span></div>
+            </div>
+
+            <div className="mt-2 grid grid-cols-1 md:grid-cols-2 gap-3">
+              {/* Левая колонка: выбор модели и паспорт */}
+              <div>
+                <label className="block text-sm font-medium mb-1">Ширина / Профиль / Диаметр</label>
+                <div className="grid grid-cols-3 gap-2">
+                  <select value={V.w} onChange={e => V.setW(+e.target.value)} className="bg-slate-50 border border-slate-300 rounded-lg px-2 py-2 text-xs">{widthOptions.map(x => <option key={x} value={x}>{x}</option>)}</select>
+                  <select value={V.a} onChange={e => V.setA(+e.target.value)} className="bg-slate-50 border border-slate-300 rounded-lg px-2 py-2 text-xs">{aspectOptions.map(x => <option key={x} value={x}>{x}</option>)}</select>
+                  <select value={V.r} onChange={e => V.setR(+e.target.value)} className="bg-slate-50 border border-slate-300 rounded-lg px-2 py-2 text-xs">{rimOptions.map(x => <option key={x} value={x}>{x}</option>)}</select>
+                </div>
+                <div className="text-xs text-slate-500 mt-1">Текущий размер: <b>{sizeLabel}</b></div>
+
+                <label className="block text-sm font-medium mt-3 mb-1">Модель шины</label>
+                <select value={V.selectedModelKey} onChange={e => V.setSelectedModelKey(e.target.value)} className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2">
+                  <option value="">— не выбрано (усреднение по размеру)</option>
+                  {MODELS.map(m => (
+                    <option key={m.key} value={m.key}>{m.brand} — {m.model} ({m.category})</option>
+                  ))}
+                </select>
+
+                {V.matches.length ? (
+                  <div className="text-xs text-slate-500 mt-1">В базе найдено {V.matches.length} записей для {sizeLabel}; ширина берётся из БД (модель/размер) или как среднее по размеру.</div>
+                ) : (
+                  <div className="text-xs text-slate-500 mt-1">Этого размера в базе нет — ширина ≈ {Math.round(V.w * K_AVG)} мм по среднему k.</div>
+                )}
+
+                <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                  <div className="text-sm font-medium mb-2">Паспорт шины</div>
+                  <div className="text-xs text-slate-700 space-y-1">
+                    <div><span className="text-slate-500">Модель:</span> <b>{passport.modelLabel || '—'}</b> <span className="text-slate-400">({cat})</span></div>
+                    <div><span className="text-slate-500">α (каркас):</span> <b>{fmt(V.alpha, 2)}</b> <span className="badge">{alphaBadge}</span></div>
+                    <div><span className="text-slate-500">k (ширина прот./ном.):</span> <b>{isFinite(kEff) ? fmt(kEff, 3) : '—'}</b> <span className="badge">{widthBadge}</span></div>
+                    <div><span className="text-slate-500">μ_base применён:</span> <b>{fmt(passport.muBase, 2)}</b> <span className="text-slate-500">({passport.reason})</span></div>
+                    <div><span className="text-slate-500">μ_eff перед:</span> <b>{isFinite(muFrontEff) ? fmt(muFrontEff, 2) : '—'}</b> · <span className="text-slate-500">μ_eff зад:</span> <b>{isFinite(muRearEff) ? fmt(muRearEff, 2) : '—'}</b></div>
+                    {passport.db && passport.db.sources ? (
+                      <div className="pt-1"><span className="text-slate-500">Источники:</span> {passport.db.sources.map((s, i) => <a key={i} href={s.url} target="_blank" rel="noreferrer" className="text-sky-700 hover:underline mr-2">{s.name}</a>)}</div>
+                    ) : null}
+                    {passport.conf && <div className="text-slate-500">Уверенность: <b>{passport.conf}</b></div>}
+                  </div>
+                </div>
+              </div>
+
+              {/* Правая колонка: α, ширина, b, давления */}
+              <div>
+                <label className="block text-sm font-medium mb-1">Коэффициент каркаса α</label>
+                <input type="range" min="0.70" max="1.05" step="0.01" value={V.alpha} onChange={e => { V.setAlpha(+e.target.value); V.setAlphaSource('manual'); }} className="w-full" />
+                <div className="text-sm">α = <b>{fmt(V.alpha, 2)}</b> <span className="badge">{alphaBadge}</span></div>
+
+                <div className="mt-3">
+                  <div className="flex items-center gap-2 mb-1"><label className="text-sm font-medium">Ширина протектора, мм</label></div>
+                  <input type="number" step="1" value={V.treadWidthMm} onChange={e => { V.setTreadWidthMm(+e.target.value || 0); V.setWidthSource('manual'); }} className="w-full number-input bg-slate-50 border border-slate-300 rounded-lg px-3 py-2" />
+                  <div className="text-xs text-slate-500 mt-1">k = ширина_протектора / номинальная_ширина. При ручном вводе источник меняется на «вручную».</div>
+                </div>
+
+                <div className="mt-3">
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-sm font-medium">Чувствительность μ к давлению, b</label>
+                    <label className="text-xs inline-flex items-center gap-2"><input type="checkbox" checked={V.bSource !== 'manual'} onChange={e => V.setBSource(e.target.checked ? 'auto' : 'manual')} /> авто</label>
+                  </div>
+                  <input type="range" min="0.10" max="0.40" step="0.01" value={V.bPressExp} disabled={V.bSource !== 'manual'} onChange={e => { V.setBPressExp(+e.target.value); V.setBSource('manual'); }} className="w-full" />
+                  <div className="text-xs text-slate-600">b = <b>{fmt(V.bPressExp, 2)}</b> {V.bSource !== 'manual' && <span className="ml-1">(по классу <b>{cat}</b>: {fmt(bDef, 2)})</span>}</div>
+                </div>
+
+                <div className="mt-3 grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-sm font-medium mb-1">Давление перед, бар</label>
+                    <input type="number" step="0.05" value={V.pressFrontBar} onChange={e => V.setPressFrontBar(+e.target.value || 0)} className="w-full number-input bg-slate-50 border border-slate-300 rounded-lg px-3 py-2" />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium mb-1">Давление зад, бар</label>
+                    <input type="number" step="0.05" value={V.samePressure ? V.pressFrontBar : V.pressRearBar} onChange={e => V.setPressRearBar(+e.target.value || 0)} disabled={V.samePressure} className={rearInputCls} />
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 mt-1 text-sm">
+                  <input id={label + '-sameP'} type="checkbox" checked={V.samePressure} onChange={e => V.setSamePressure(e.target.checked)} />
+                  <label htmlFor={label + '-sameP'}>Одинаковое перед/зад</label>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <div className="max-w-7xl mx-auto p-6">
+          <header className="mb-6">
+            <h1 className="text-2xl font-bold tracking-tight">Визуальный калькулятор пятна контакта — v7.3</h1>
+          </header>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <section className="lg:col-span-1 rounded-2xl bg-white shadow p-4 space-y-4">
+              <h2 className="font-semibold">Автомобиль и давление</h2>
+              <div className="grid grid-cols-2 gap-3">
+                <div><label className="block text-sm font-medium mb-1">Масса авто, кг</label><input type="number" step="1" value={massKg} onChange={e=>setMassKg(+e.target.value||0)} className="w-full number-input bg-slate-50 border border-slate-300 rounded-lg px-3 py-2" /></div>
+                <div><label className="block text-sm font-medium mb-1">Развеска на перед, %</label><input type="range" min="20" max="80" value={frontPct} onChange={e=>setFrontPct(+e.target.value)} className="w-full"/><div className="text-sm">{frontPct}% / {fmt(100-frontPct,0)}% (перед/зад)</div></div>
+                <div><label className="block text-sm font-medium mb-1">Колёс на передней оси</label><select value={wheelsFront} onChange={e=>setWheelsFront(+e.target.value)} className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2"><option value={2}>2</option><option value={4}>4 (спарка)</option></select></div>
+                <div><label className="block text-sm font-medium mb-1">Колёс на задней оси</label><select value={wheelsRear} onChange={e=>setWheelsRear(+e.target.value)} className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2"><option value={2}>2</option><option value={4}>4 (спарка)</option></select></div>
+              </div>
+
+              <div className="border-t pt-3">
+                <h3 className="font-semibold mb-2">Режим ввода давления</h3>
+                <div className="flex items-center gap-4 text-sm">
+                  <label className="inline-flex items-center gap-2"><input type="radio" name="pmode" checked={pressureMode==='hot'} onChange={()=>setPressureMode('hot')} /> Ввожу сразу «горячее»</label>
+                  <label className="inline-flex items-center gap-2"><input type="radio" name="pmode" checked={pressureMode==='cold'} onChange={()=>setPressureMode('cold')} /> «Холодное» → посчитать «горячее»</label>
+                </div>
+                {pressureMode==='cold' && (
+                  <div className="grid grid-cols-2 gap-3 mt-2">
+                    <div><label className="block text-sm font-medium mb-1">T<sub>хол</sub>, °C</label><input type="number" step="1" value={TcoldC} onChange={e=>setTcoldC(+e.target.value||0)} className="w-full number-input bg-slate-50 border border-slate-300 rounded-lg px-3 py-2" /></div>
+                    <div><label className="block text-sm font-medium mb-1">P<sub>атм</sub>, бар</label><input type="number" step="0.01" value={PatmBar} onChange={e=>setPatmBar(+e.target.value||0)} className="w-full number-input bg-slate-50 border border-slate-300 rounded-lg px-3 py-2" /></div>
+                    <div><label className="block text-sm font-medium mb-1">T<sub>гор</sub> перед, °C</label><input type="number" step="1" value={ThotFrontC} onChange={e=>setThotFrontC(+e.target.value||0)} className="w-full number-input bg-slate-50 border border-slate-300 rounded-lg px-3 py-2" /></div>
+                    <div><label className="block text-sm font-medium mb-1">T<sub>гор</sub> зад, °C</label><input type="number" step="1" value={ThotRearC} onChange={e=>setThotRearC(+e.target.value||0)} className="w-full number-input bg-slate-50 border border-slate-300 rounded-lg px-3 py-2" /></div>
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* Варианты A/B + результаты */}
+            <section className="lg:col-span-2 grid grid-cols-1 gap-6">
+              <div className="grid md:grid-cols-2 gap-6">
+                <VariantCard label="Вариант A" V={A} muFrontEff={(stateA.patches.FL.cap + stateA.patches.FR.cap)/Math.max(stateA.patches.FL.Fz + stateA.patches.FR.Fz,1)} muRearEff={(stateA.patches.RL.cap + stateA.patches.RR.cap)/Math.max(stateA.patches.RL.Fz + stateA.patches.RR.Fz,1)} />
+                <VariantCard label="Вариант B" V={B} muFrontEff={(stateB.patches.FL.cap + stateB.patches.FR.cap)/Math.max(stateB.patches.FL.Fz + stateB.patches.FR.Fz,1)} muRearEff={(stateB.patches.RL.cap + stateB.patches.RR.cap)/Math.max(stateB.patches.RL.Fz + stateB.patches.RR.Fz,1)} />
+              </div>
+
+              <div className="rounded-2xl bg-white shadow p-4">
+                <h2 className="font-semibold mb-2">Итоги давлений</h2>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+                  <EffRow label="A" V={A} />
+                  <EffRow label="B" V={B} />
+                </div>
+              </div>
+
+              <PatchOverlay title="Наложение пятен — ПЕРЕДНЯЯ ОСЬ" axis="front" />
+              <PatchOverlay title="Наложение пятен — ЗАДНЯЯ ОСЬ" axis="rear" />
+            </section>
+          </div>
+
+          {/* ====== ПОЛНОШИРИННЫЙ БЛОК ДИНАМИКИ (контролы сверху) ====== */}
+          <section className="rounded-2xl bg-white shadow p-4 mt-6">
+            <h2 className="font-semibold mb-3">Динамика в повороте (оба варианта)</h2>
+            <div className="grid md:grid-cols-3 sm:grid-cols-2 grid-cols-1 gap-4 mb-4">
+              <div>
+                <label className="block text-sm font-medium mb-1">Скорость, км/ч</label>
+                <input type="range" min="10" max="250" step="1" value={speedKmh} onChange={e=>setSpeedKmh(+e.target.value)} className="w-full" />
+                <div className="text-xs text-slate-600">{speedKmh} км/ч</div>
+              </div>
+              <div>
+                <label className="block text-sm font-medium mb-1">Радиус траектории, м</label>
+                <input type="range" min="5" max="300" step="1" value={radiusM} onChange={e=>setRadiusM(+e.target.value)} className="w-full" />
+                <div className="text-xs text-slate-600">R = {radiusM} м</div>
+              </div>
+              <div>
+                <label className="block text-sm font-medium mb-1">Коэфф. сцепления покрытия μ</label>
+                <input type="range" min="0.6" max="1.4" step="0.01" value={muRoad} onChange={e=>setMuRoad(+e.target.value)} className="w-full" />
+                <div className="text-xs text-slate-600">μ = {fmt(muRoad,2)} (сухой асфальт ≈ 1.0)</div>
+              </div>
+            </div>
+
+            <div className="grid lg:grid-cols-2 gap-6">
+              <CornerGrid which="A" state={stateA} maxWGlobal={maxWGlobal} maxLGlobal={maxLGlobal} />
+              <CornerGrid which="B" state={stateB} maxWGlobal={maxWGlobal} maxLGlobal={maxLGlobal} />
+            </div>
+          </section>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
